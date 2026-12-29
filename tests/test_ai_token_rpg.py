@@ -1,4 +1,5 @@
 import json
+import subprocess
 from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 from unittest import mock
@@ -238,8 +239,8 @@ def test_fetch_gist_store_reads_aggregate_backup():
     assert store["days"]["2026-07-20"]["codex"]["input"] == 123
 
 
-def test_run_writes_local_card_and_data_without_push(tmp_path):
-    args = SimpleNamespace(
+def run_args(tmp_path, **overrides):
+    values = dict(
         tz="Asia/Seoul",
         gist_id="",
         lock_path=str(tmp_path / ".lock"),
@@ -255,6 +256,12 @@ def test_run_writes_local_card_and_data_without_push(tmp_path):
         card_filename="ai-token-rpg",
         data_filename="ai-token-rpg-data.json",
     )
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def test_run_writes_local_card_and_data_without_push(tmp_path):
+    args = run_args(tmp_path)
     with mock.patch("ai_token_rpg.aggregate_claude", return_value={"2026-07-20": usage(input=100)}):
         card, status = rpg.run(args)
     assert status is None
@@ -262,3 +269,74 @@ def test_run_writes_local_card_and_data_without_push(tmp_path):
     assert (tmp_path / "data.json").exists()
     assert (tmp_path / "card.txt").read_text(encoding="utf-8") == card
 
+
+@pytest.mark.parametrize(
+    ("model", "input_output", "cache_read"),
+    [
+        ("claude-fable-5-2", 48.0, 0.20),
+        ("claude-fable-5-1", 60.0, 0.25),
+        ("claude-fable-5", 60.0, 1.00),
+        ("claude-opus-5-6", 24.0, 0.20),
+        ("claude-opus-5-5", 24.0, 0.20),
+        ("claude-opus-5", 30.0, 0.50),
+        ("claude-sonnet-5-6", 12.0, 0.10),
+        ("claude-sonnet-5-5", 12.0, 0.10),
+        ("claude-sonnet-5", 12.0, 0.20),
+        ("claude-haiku-4-5-20251001", 6.0, 0.10),
+    ],
+)
+def test_claude_cost_matches_price_list(model, input_output, cache_read):
+    million = 1_000_000
+    cost = rpg.claude_record_cost(model, {"input_tokens": million, "output_tokens": million})
+    assert cost == pytest.approx(input_output)
+    assert rpg.claude_record_cost(model, {"cache_read_input_tokens": million}) == pytest.approx(cache_read)
+
+
+def test_haiku_5_5_cost_depends_on_prompt_length():
+    short = {"input_tokens": 50_000, "cache_read_input_tokens": 50_000, "output_tokens": 1_000}
+    long = {"input_tokens": 50_001, "cache_read_input_tokens": 50_000, "output_tokens": 1_000}
+    assert rpg.claude_record_cost("claude-haiku-5-5", short) == pytest.approx(0.006)
+    assert rpg.claude_record_cost("claude-haiku-5-5", long) == pytest.approx(0.0300005)
+
+
+def test_merge_takes_cost_from_the_more_complete_record():
+    stored = usage(input=100, cost=5.0)
+    assert rpg.merge_usage(stored, usage(input=100, cost=2.0))["cost"] == 2.0
+    assert rpg.merge_usage(stored, usage(input=60, cost=9.0))["cost"] == 5.0
+    other_machine = usage(cache_read=1_000, cost=2.0)
+    assert rpg.merge_usage(stored, other_machine)["cost"] == 5.0
+    assert rpg.merge_usage(other_machine, stored)["cost"] == 5.0
+
+
+def test_import_legacy_reads_usage_card_store(tmp_path):
+    legacy = tmp_path / "usage-card.json"
+    legacy.write_text(json.dumps({"days": {"2026-01-05": {"input": 7, "output": 1}}}), encoding="utf-8")
+    rpg.run(run_args(tmp_path, import_legacy=str(legacy)))
+    saved = json.loads((tmp_path / "data.json").read_text(encoding="utf-8"))
+    assert saved["days"]["2026-01-05"]["claude"]["input"] == 7
+
+
+@pytest.mark.parametrize("content", [None, "{broken", '{"days": {}}'])
+def test_import_legacy_stops_when_nothing_can_be_imported(tmp_path, content):
+    legacy = tmp_path / "usage-card.json"
+    if content is not None:
+        legacy.write_text(content, encoding="utf-8")
+    with pytest.raises(SystemExit, match="--import-legacy"):
+        rpg.run(run_args(tmp_path, import_legacy=str(legacy)))
+    assert not (tmp_path / "data.json").exists()
+
+
+@pytest.mark.parametrize("broken", ['{"days": {"2025-01-05": {"cla', "[]"])
+def test_run_keeps_a_copy_of_unreadable_store(tmp_path, capsys, broken):
+    (tmp_path / "data.json").write_text(broken, encoding="utf-8")
+    rpg.run(run_args(tmp_path))
+    copies = list(tmp_path.glob("data.json.corrupt-*"))
+    assert [copy.read_text(encoding="utf-8") for copy in copies] == [broken]
+    assert "data.json.corrupt-" in capsys.readouterr().err
+
+
+def test_gh_timeout_is_reported_as_push_failure(tmp_path):
+    args = run_args(tmp_path, push=True, force=True, gist_id="abc")
+    with mock.patch("ai_token_rpg.subprocess.run", side_effect=subprocess.TimeoutExpired("gh", 60)):
+        _, status = rpg.run(args)
+    assert status.startswith("push failed")
