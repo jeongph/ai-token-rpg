@@ -55,11 +55,11 @@ export AI_TOKEN_RPG_GIST_ID=<GIST_ID>
 python3 src/ai_token_rpg.py --push --force
 ```
 
-기존 `ai-usage-card/data.json`을 이어받으려면 최초 실행에만 다음 옵션을 사용합니다. 기존 형식은 Claude 데이터로 자동 변환됩니다.
+기존 `ai-usage-card/src/data.json`을 이어받으려면 최초 실행에만 다음 옵션을 사용합니다. 기존 형식은 Claude 데이터로 자동 변환됩니다.
 
 ```sh
 python3 src/ai_token_rpg.py \
-  --import-legacy ../ai-usage-card/data.json \
+  --import-legacy ../ai-usage-card/src/data.json \
   --push --force
 ```
 
@@ -166,6 +166,7 @@ level = min(200, max(1, level))
 | 파일 | 용도 |
 |---|---|
 | `src/data.json` | 날짜·공급자별 누적 집계 |
+| `src/data.json.corrupt-<시각>` | `data.json`을 읽지 못했을 때 옮겨 둔 원본. 합계가 갑자기 줄었다면 확인 |
 | `src/card.txt` | 렌더링된 카드 |
 | `src/.last_push` | Gist push 간격 기록 |
 | `src/.token-rpg.lock` | 동시 훅 실행 잠금 |

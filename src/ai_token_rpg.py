@@ -39,17 +39,32 @@ LEVEL_EXPONENT = 4.5
 GAUGE_SIZE = 10
 PROVIDERS = ("claude", "codex")
 
-# USD per 1M tokens: (input, output). Prefix matching; list-price estimate only.
+# USD per 1M tokens: (input, output, cache read multiplier). List-price estimate only.
+# Prefix matching; the longest match wins (claude-opus-5-6 before claude-opus-5).
+# Source: https://platform.claude.com/docs/en/about-claude/pricing (checked 2026-12-29)
 CLAUDE_PRICING = {
-    "claude-fable-5": (10.0, 50.0),
-    "claude-opus-4-8": (5.0, 25.0),
-    "claude-opus-4-7": (5.0, 25.0),
-    "claude-opus-4-6": (5.0, 25.0),
-    "claude-opus-4-5": (5.0, 25.0),
-    "claude-sonnet-5": (3.0, 15.0),
-    "claude-sonnet-4-6": (3.0, 15.0),
-    "claude-sonnet-4-5": (3.0, 15.0),
-    "claude-haiku-4-5": (1.0, 5.0),
+    "claude-fable-5-2": (8.0, 40.0, 0.025),
+    "claude-fable-5-1": (10.0, 50.0, 0.025),
+    "claude-fable-5": (10.0, 50.0, 0.10),
+    "claude-opus-5-6": (4.0, 20.0, 0.05),
+    "claude-opus-5-5": (4.0, 20.0, 0.05),
+    "claude-opus-5": (5.0, 25.0, 0.10),
+    "claude-opus-4-8": (5.0, 25.0, 0.10),
+    "claude-opus-4-7": (5.0, 25.0, 0.10),
+    "claude-opus-4-6": (5.0, 25.0, 0.10),
+    "claude-opus-4-5": (5.0, 25.0, 0.10),
+    "claude-sonnet-5-6": (2.0, 10.0, 0.05),
+    "claude-sonnet-5-5": (2.0, 10.0, 0.05),
+    "claude-sonnet-5": (2.0, 10.0, 0.10),
+    "claude-sonnet-4-6": (3.0, 15.0, 0.10),
+    "claude-sonnet-4-5": (3.0, 15.0, 0.10),
+    "claude-haiku-5-5": (0.10, 0.50, 0.10),
+    "claude-haiku-4-5": (1.0, 5.0, 0.10),
+}
+# Models whose whole request is billed at other rates once the prompt
+# (input + cache writes + cache reads) is longer than the limit.
+CLAUDE_LONG_PROMPT_PRICING = {
+    "claude-haiku-5-5": (100_000, (0.50, 2.50, 0.10)),
 }
 
 HERE = Path(__file__).resolve().parent
@@ -159,7 +174,15 @@ def merge_usage(left: Any, right: Any) -> dict[str, Any]:
     merged = empty_usage()
     for key in COMPONENTS:
         merged[key] = max(a[key], b[key])
-    merged["cost"] = max(a["cost"], b["cost"])
+    # Cost follows the record that covers the other one. When both are equal the
+    # newer one wins, so a corrected price list also fixes days already stored.
+    # Records that only partly overlap (two machines) keep the larger cost.
+    if all(b[key] >= a[key] for key in COMPONENTS):
+        merged["cost"] = b["cost"]
+    elif all(a[key] >= b[key] for key in COMPONENTS):
+        merged["cost"] = a["cost"]
+    else:
+        merged["cost"] = max(a["cost"], b["cost"])
     return merged
 
 
@@ -212,13 +235,16 @@ def parse_date(timestamp: Any, tz_name: str = DEFAULT_TZ) -> str | None:
         return None
 
 
-def claude_rates(model: Any) -> tuple[float, float] | None:
+def claude_rates(model: Any, prompt_tokens: int = 0) -> tuple[float, float, float] | None:
     if not isinstance(model, str):
         return None
-    for prefix, rates in CLAUDE_PRICING.items():
-        if model.startswith(prefix):
-            return rates
-    return None
+    prefix = max((key for key in CLAUDE_PRICING if model.startswith(key)), key=len, default=None)
+    if prefix is None:
+        return None
+    limit, long_rates = CLAUDE_LONG_PROMPT_PRICING.get(prefix, (None, None))
+    if limit is not None and prompt_tokens > limit:
+        return long_rates
+    return CLAUDE_PRICING[prefix]
 
 
 def claude_cache_creation(usage: dict[str, Any]) -> tuple[int, int]:
@@ -232,17 +258,19 @@ def claude_cache_creation(usage: dict[str, Any]) -> tuple[int, int]:
 
 
 def claude_record_cost(model: Any, usage: dict[str, Any]) -> float:
-    rates = claude_rates(model)
+    cache_5m, cache_1h = claude_cache_creation(usage)
+    input_tokens = safe_int(usage.get("input_tokens"))
+    cache_read = safe_int(usage.get("cache_read_input_tokens"))
+    rates = claude_rates(model, input_tokens + cache_5m + cache_1h + cache_read)
     if rates is None:
         return 0.0
-    input_rate, output_rate = rates
-    cache_5m, cache_1h = claude_cache_creation(usage)
+    input_rate, output_rate, read_multiplier = rates
     return (
-        safe_int(usage.get("input_tokens")) * input_rate
+        input_tokens * input_rate
         + safe_int(usage.get("output_tokens")) * output_rate
         + cache_5m * input_rate * 1.25
         + cache_1h * input_rate * 2.0
-        + safe_int(usage.get("cache_read_input_tokens")) * input_rate * 0.10
+        + cache_read * input_rate * read_multiplier
     ) / 1_000_000.0
 
 
@@ -550,12 +578,38 @@ def render_card(store: dict[str, Any], today: date, updated: str) -> str:
     ) + "\n"
 
 
-def load_json_file(path: str | Path, tz_name: str = DEFAULT_TZ) -> dict[str, Any]:
-    try:
-        with open(path, encoding="utf-8") as handle:
-            return normalize_store(json.load(handle), tz_name)
-    except (OSError, json.JSONDecodeError, TypeError):
+def load_local_store(path: str | Path, tz_name: str = DEFAULT_TZ) -> dict[str, Any]:
+    """Load the accumulated store without ever discarding one that cannot be parsed.
+
+    Days whose logs were cleaned up exist only in this file, so a broken file is
+    moved aside instead of being overwritten by the next save.
+    """
+    source = Path(path)
+    if not source.exists():
         return empty_store(tz_name)
+    try:
+        value = json.loads(source.read_text(encoding="utf-8"))
+        if isinstance(value, dict) and isinstance(value.get("days"), dict):
+            return normalize_store(value, tz_name)
+        reason = "unexpected shape"
+    except ValueError as error:  # JSON and UTF-8 errors; OSError propagates so nothing is overwritten
+        reason = str(error)
+    backup = source.with_name(f"{source.name}.corrupt-{datetime.now().strftime('%Y%m%d%H%M%S%f')}")
+    os.replace(source, backup)
+    print(f"data read error ({reason}): moved to {backup}", file=sys.stderr)
+    return empty_store(tz_name)
+
+
+def load_legacy_store(path: str | Path, tz_name: str = DEFAULT_TZ) -> dict[str, Any]:
+    """Load the file named by --import-legacy, or stop: a silent miss looks like a finished import."""
+    try:
+        value = json.loads(Path(path).expanduser().read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"--import-legacy: cannot read {path}: {error}")
+    store = normalize_store(value, tz_name)
+    if not store["days"]:
+        raise SystemExit(f"--import-legacy: no usage days in {path}")
+    return store
 
 
 def atomic_write(path: str | Path, content: str) -> None:
@@ -696,11 +750,11 @@ def run(args: argparse.Namespace) -> tuple[str, str | None]:
     gist_id = normalize_gist_id(args.gist_id)
 
     with file_lock(args.lock_path):
-        local = load_json_file(args.data_path, args.tz)
-        legacy = load_json_file(args.import_legacy, args.tz) if args.import_legacy else None
+        legacy = load_legacy_store(args.import_legacy, args.tz) if args.import_legacy else None
+        local = load_local_store(args.data_path, args.tz)
         claude = store_from_provider("claude", aggregate_claude(args.claude_root, args.tz), args.tz)
         codex = store_from_provider("codex", aggregate_codex(args.codex_home, args.tz), args.tz)
-        store = merge_stores(local, legacy, claude, codex, tz_name=args.tz)
+        store = merge_stores(legacy, local, claude, codex, tz_name=args.tz)
         store["updated_at"] = now.isoformat(timespec="seconds")
         save_store(store, args.data_path)
 
@@ -724,7 +778,7 @@ def run(args: argparse.Namespace) -> tuple[str, str | None]:
                 push_gist(gist_id, args.card_filename, args.data_filename, card, store)
                 atomic_write(args.last_push_path, now.isoformat(timespec="seconds"))
                 status = "pushed"
-            except (RuntimeError, json.JSONDecodeError, OSError) as error:
+            except (RuntimeError, json.JSONDecodeError, OSError, subprocess.TimeoutExpired) as error:
                 status = f"push failed: {error}"
         elif args.push:
             status = "skipped (push interval)"

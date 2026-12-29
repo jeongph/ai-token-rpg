@@ -1,5 +1,6 @@
 # Local usage data and generated artifacts
 data.json
+data.json.*
 card.txt
 .last_push
 .token-rpg.lock
